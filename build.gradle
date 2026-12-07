@@ -72,7 +72,7 @@ subprojects {
 
     // Versions of testing dependencies
     junitVersion = '5.14.4'
-    mockitoVersion = '5.24.0'
+    mockitoVersion = '5.25.0'
     hamcrestVersion = '3.0'
   }
 
