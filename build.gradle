@@ -37,7 +37,7 @@ plugins {
   // Plugin to display the Gradle task graph
   //noinspection SpellCheckingInspection
   id 'org.barfuin.gradle.taskinfo' version '2.2.1'
-  id 'com.google.protobuf' version '0.9.6' apply false // Maybe keep in sync with `plugins` in `protos/build.gradle
+  id 'com.google.protobuf' version '0.10.1' apply false // Maybe keep in sync with `plugins` in `protos/build.gradle
 }
 
 allprojects {
