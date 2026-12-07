@@ -63,7 +63,7 @@ subprojects {
 
   ext {
     slf4jVersion = '2.0.20'
-    commonsLangVersion = '3.21.0'
+    commonsLangVersion = '3.22.0'
     sqliteDriverVersion = '3.54.1.0'
     gradleWrapperVersion = '8.14.6'
     protobufVersion = '3.25.9' // Keep in sync with protobufVersion in `protos/build.gradle`
