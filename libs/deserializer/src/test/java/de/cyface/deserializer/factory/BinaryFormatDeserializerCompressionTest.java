@@ -192,6 +192,32 @@ class BinaryFormatDeserializerCompressionTest {
         assertThat(exception.getSuppressed(), is(not(emptyArray())));
     }
 
+    /**
+     * Version 0 never existed, so such a header only occurs in data decoded
+     * with the wrong compression. It must not be reported as an unsupported
+     * version.
+     */
+    @ParameterizedTest
+    @EnumSource(value = Encoding.class,
+            names = {"RAW_DEFLATE", "UNCOMPRESSED_WITH_HEADER"})
+    void testRead_forVersionZero(final Encoding encoding) {
+        // Arrange
+        final var data = encoding.encode(message(lifecycle(), locations()),
+                (short) 0);
+
+        // Act, Assert
+        assertThrows(IOException.class, () -> read(data));
+    }
+
+    @Test
+    void testRead_forIncompleteVersionHeader() {
+        // Arrange
+        final var data = new byte[] {0x00};
+
+        // Act, Assert
+        assertThrows(IOException.class, () -> read(data));
+    }
+
     @Test
     void testRead_forInvalidLifecycleEvents() {
         // Arrange

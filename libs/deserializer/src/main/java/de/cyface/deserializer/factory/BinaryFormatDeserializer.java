@@ -232,8 +232,10 @@ public class BinaryFormatDeserializer implements Deserializer {
      * never start with 0x00 (field number 0 is illegal), so the two formats
      * are unambiguous.
      *
-     * @throws IOException If the stream is not a Protobuf message or the
-     *             message contains no known field
+     * @throws IOException If the stream is not a Protobuf message, the
+     *             message contains no known field or the version header is
+     *             incomplete or 0, which never existed and so only occurs in
+     *             data decoded with the wrong compression
      * @throws UnsupportedFileVersion If the version header is not supported
      */
     private static de.cyface.protos.model.Measurement parse(
@@ -241,23 +243,20 @@ public class BinaryFormatDeserializer implements Deserializer {
             throws IOException, UnsupportedFileVersion {
         final var pushback = new PushbackInputStream(decompressedStream, 2);
         final var firstTwoBytes = new byte[2];
-        final int bytesRead = pushback.read(firstTwoBytes, 0, 2);
-        if (bytesRead > 0) {
-            pushback.unread(firstTwoBytes, 0, bytesRead);
-        }
-
+        final int bytesRead = pushback.readNBytes(firstTwoBytes, 0, 2);
         if (bytesRead >= 1 && firstTwoBytes[0] == 0x00) {
-            // Cyface format: validate the version and consume the 2-byte header.
-            final short version = bytesRead == 2
-                    ? (short) (((firstTwoBytes[0] & 0xFF) << 8) | (firstTwoBytes[1] & 0xFF))
-                    : 0;
+            // Cyface format: validate the consumed 2-byte header
+            if (bytesRead < 2 || firstTwoBytes[1] == 0x00) {
+                throw new IOException("Invalid version header.");
+            }
+            final int version = firstTwoBytes[1] & 0xFF;
             if (version != TRANSFER_FILE_FORMAT_VERSION) {
-                throw new UnsupportedFileVersion(
-                        String.format("Encountered data in invalid format version (%s).", version));
+                throw new UnsupportedFileVersion(String.format(
+                        "Encountered data in invalid format version (%s).",
+                        version));
             }
-            if (pushback.read() == -1 || pushback.read() == -1) {
-                throw new IOException("Unexpected end of stream while discarding version header.");
-            }
+        } else if (bytesRead > 0) {
+            pushback.unread(firstTwoBytes, 0, bytesRead);
         }
         // Stream now points at the raw protobuf payload.
         final var message =
