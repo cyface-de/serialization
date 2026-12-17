@@ -19,6 +19,7 @@
 package de.cyface.deserializer.factory;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.emptyArray;
@@ -176,8 +177,8 @@ class BinaryFormatDeserializerCompressionTest {
      * The later attempts fail as well, but must not hide it.
      */
     @ParameterizedTest
-    @EnumSource(value = Encoding.class, names = {"GZIP", "ZLIB",
-            "RAW_DEFLATE", "UNCOMPRESSED_WITH_HEADER"})
+    @EnumSource(value = Encoding.class,
+            names = {"GZIP", "ZLIB", "RAW_DEFLATE"})
     void testRead_forUnsupportedVersion(final Encoding encoding) {
         // Arrange
         final var data = encoding.encode(message(lifecycle(), locations()),
@@ -204,6 +205,43 @@ class BinaryFormatDeserializerCompressionTest {
         // Arrange
         final var data = encoding.encode(message(lifecycle(), locations()),
                 (short) 0);
+
+        // Act, Assert
+        assertThrows(IOException.class, () -> read(data));
+    }
+
+    /**
+     * Uncompressed uploads never use an older version, so such a header in
+     * uncompressed data is invalid data.
+     */
+    @Test
+    void testRead_forUncompressedDataWithUnsupportedVersion() {
+        // Arrange
+        final var data = Encoding.UNCOMPRESSED_WITH_HEADER
+                .encode(message(lifecycle(), locations()), (short) 2);
+
+        // Act
+        final var exception =
+                assertThrows(IOException.class, () -> read(data));
+
+        // Assert
+        assertThat(exception.getMessage(), is("Invalid version header."));
+    }
+
+    /**
+     * A truncated raw DEFLATE stream that starts with a stored block. Read
+     * as uncompressed data, its first bytes 0x00 and the low byte of the
+     * block length look like a version header. The deserializer must report
+     * the read error, not an unsupported version.
+     */
+    @Test
+    void testRead_forTruncatedRawDeflateWithStoredBlock() {
+        // Arrange
+        final var payload = withHeader(message(lifecycle(), locations()),
+                BinaryFormatDeserializer.TRANSFER_FILE_FORMAT_VERSION);
+        final var data = truncatedStoredBlock(payload);
+        assertThat(data[0], is((byte) 0x00));
+        assertThat(data[1], is(not(anyOf(is((byte) 0), is((byte) 3)))));
 
         // Act, Assert
         assertThrows(IOException.class, () -> read(data));
@@ -346,6 +384,20 @@ class BinaryFormatDeserializerCompressionTest {
         } finally {
             inflater.end();
         }
+    }
+
+    /**
+     * Stores <code>payload</code> in a non-final stored raw DEFLATE block
+     * and cuts the stream in the middle of the block.
+     */
+    private static byte[] truncatedStoredBlock(final byte[] payload) {
+        final int length = payload.length;
+        final var stream = new ByteArrayOutputStream();
+        stream.writeBytes(new byte[] {
+                0x00, (byte) length, (byte) (length >>> 8),
+                (byte) ~length, (byte) (~length >>> 8)});
+        stream.write(payload, 0, length / 2);
+        return stream.toByteArray();
     }
 
     /**

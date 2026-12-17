@@ -140,7 +140,7 @@ public class BinaryFormatDeserializer implements Deserializer {
         }
         // Some partner apps upload uncompressed Protobuf.
         try {
-            return parse(new ByteArrayInputStream(bytes));
+            return parse(new ByteArrayInputStream(bytes), false);
         } catch (final IOException | UnsupportedFileVersion e) {
             failures.add(e);
         }
@@ -149,9 +149,9 @@ public class BinaryFormatDeserializer implements Deserializer {
 
     /**
      * Selects the failure to report if no attempt succeeds: an
-     * {@link UnsupportedFileVersion}, because the attempt that found it could
-     * decompress the data, or else the failure of the last attempt. The other
-     * failures are added to it as suppressed exceptions.
+     * {@link UnsupportedFileVersion}, because only an attempt that could
+     * decompress the data reports one, or else the failure of the last
+     * attempt. The other failures are added to it as suppressed exceptions.
      *
      * @return An {@link IOException} to throw
      * @throws UnsupportedFileVersion If one attempt found an unsupported
@@ -197,7 +197,7 @@ public class BinaryFormatDeserializer implements Deserializer {
             throws IOException, UnsupportedFileVersion {
         try (final var gzipStream = new GZIPInputStream(
                 new ByteArrayInputStream(compressedBytes))) {
-            return parse(gzipStream);
+            return parse(gzipStream, true);
         }
     }
 
@@ -215,7 +215,7 @@ public class BinaryFormatDeserializer implements Deserializer {
         final var inflater = new Inflater(!isZlibWrapped);
         try (final var inflated = new InflaterInputStream(
                 new ByteArrayInputStream(compressedBytes), inflater)) {
-            return parse(inflated);
+            return parse(inflated, true);
         } finally {
             // InflaterInputStream does not end an Inflater it did not create.
             inflater.end();
@@ -232,14 +232,21 @@ public class BinaryFormatDeserializer implements Deserializer {
      * never start with 0x00 (field number 0 is illegal), so the two formats
      * are unambiguous.
      *
+     * @param decompressedStream The data to parse
+     * @param decompressed <code>true</code> if a decompression produced the
+     *            data. Only then is a version header other than the current
+     *            one an {@link UnsupportedFileVersion}: uncompressed uploads
+     *            never use an older version, so in uncompressed data such a
+     *            header is the start of compressed data.
      * @throws IOException If the stream is not a Protobuf message, the
      *             message contains no known field or the version header is
-     *             incomplete or 0, which never existed and so only occurs in
-     *             data decoded with the wrong compression
-     * @throws UnsupportedFileVersion If the version header is not supported
+     *             invalid: incomplete, 0 (which never existed) or, in
+     *             uncompressed data, not the current version
+     * @throws UnsupportedFileVersion If decompressed data has an unsupported
+     *             version header
      */
     private static de.cyface.protos.model.Measurement parse(
-            final InputStream decompressedStream)
+            final InputStream decompressedStream, final boolean decompressed)
             throws IOException, UnsupportedFileVersion {
         final var pushback = new PushbackInputStream(decompressedStream, 2);
         final var firstTwoBytes = new byte[2];
@@ -250,6 +257,9 @@ public class BinaryFormatDeserializer implements Deserializer {
                 throw new IOException("Invalid version header.");
             }
             final int version = firstTwoBytes[1] & 0xFF;
+            if (version != TRANSFER_FILE_FORMAT_VERSION && !decompressed) {
+                throw new IOException("Invalid version header.");
+            }
             if (version != TRANSFER_FILE_FORMAT_VERSION) {
                 throw new UnsupportedFileVersion(String.format(
                         "Encountered data in invalid format version (%s).",
