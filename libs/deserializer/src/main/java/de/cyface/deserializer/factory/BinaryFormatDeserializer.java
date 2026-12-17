@@ -22,13 +22,13 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PushbackInputStream;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.Inflater;
 import java.util.zip.InflaterInputStream;
-import java.util.zip.ZipException;
 
 import de.cyface.deserializer.Deserializer;
 import de.cyface.deserializer.UnsupportedFileVersion;
@@ -86,51 +86,64 @@ public class BinaryFormatDeserializer implements Deserializer {
         this.compressedData = Objects.requireNonNull(compressedData);
     }
 
+    /**
+     * Reads the measurement in two steps. The first step finds the
+     * compression: it tries GZIP (only with the GZIP magic bytes), DEFLATE
+     * with ZLIB header and raw DEFLATE (first the mode the header check
+     * suggests) and finally uncompressed data. An attempt fails on any
+     * <code>IOException</code>, on {@link UnsupportedFileVersion} and if the
+     * decoded message contains no known field, because decoding with the
+     * wrong mode can produce such a message without an error. The second
+     * step builds the tracks from the first message that was decoded.
+     *
+     * @return The deserialized measurement
+     * @throws IOException If no attempt succeeds. Contains the failures of
+     *             the earlier attempts as suppressed exceptions.
+     * @throws UnsupportedFileVersion If no attempt succeeds and the last
+     *             one found an unsupported format version
+     * @throws InvalidLifecycleEvents If the decoded lifecycle events are
+     *             invalid
+     * @throws NoTracksRecorded If the decoded message contains no track
+     */
     @Override
-    public Measurement read() throws IOException, InvalidLifecycleEvents, UnsupportedFileVersion, NoTracksRecorded {
-        // Buffer the full compressed stream upfront so we can retry with different decompression
-        // modes without re-reading from the source stream.
-        final byte[] compressedBytes = compressedData.readAllBytes();
+    public Measurement read() throws IOException, InvalidLifecycleEvents,
+            UnsupportedFileVersion, NoTracksRecorded {
+        final var message = decode(compressedData.readAllBytes());
+        return V3UncompressedBinaryFormatDeserializer.toMeasurement(
+                metaData, message);
+    }
 
-        // Three distinct compression formats are encountered in practice:
-        //
-        //  1. GZIP       — magic bytes 0x1F 0x8B; requires GZIPInputStream.
-        //  2. ZLIB       — satisfies (CMF & 0x0F) == 8 AND (CMF*256+FLG) % 31 == 0; Inflater(false).
-        //  3. Raw DEFLATE— no header; the Cyface SDK default; Inflater(true).
-        //
-        // Detection is best-effort: GZIP magic bytes are unambiguous, but a raw DEFLATE stream can
-        // accidentally satisfy the ZLIB header check, so we always retry on ZipException.
-
-        if (isGzip(compressedBytes)) {
+    /**
+     * Decodes <code>bytes</code> with the first compression that yields a
+     * plausible Protobuf message, see {@link #read()}.
+     */
+    private static de.cyface.protos.model.Measurement decode(
+            final byte[] bytes) throws IOException, UnsupportedFileVersion {
+        final var failures = new ArrayList<Exception>();
+        if (isGzip(bytes)) {
             try {
-                return readGzip(compressedBytes);
-            } catch (ZipException e) {
-                // Unlikely, but fall through and try as DEFLATE/ZLIB below.
+                return readGzip(bytes);
+            } catch (final IOException | UnsupportedFileVersion e) {
+                failures.add(e);
             }
         }
-
-        // Four distinct formats are encountered in practice:
-        //
-        //  1. GZIP          — handled above.
-        //  2. ZLIB          — standard ZLIB wrapper; Inflater(nowrap=false).
-        //  3. Raw DEFLATE   — no header; Cyface/iOS SDK default; Inflater(nowrap=true).
-        //  4. Uncompressed  — raw protobuf bytes, no compression at all (observed from iOS partners).
-        //
-        // Try both DEFLATE modes first (ZLIB detection can be a false positive), then fall back to
-        // treating the bytes as an uncompressed protobuf stream.
-        final boolean isZlibWrapped = isZlib(compressedBytes);
-        try {
-            return readDeflate(compressedBytes, isZlibWrapped);
-        } catch (ZipException ignored) {
-            // fall through and retry with opposite nowrap mode
+        // `isZlib` may be a false positive, so both modes are tried.
+        final boolean isZlibWrapped = isZlib(bytes);
+        for (final boolean zlibWrapped
+                : new boolean[] {isZlibWrapped, !isZlibWrapped}) {
+            try {
+                return readDeflate(bytes, zlibWrapped);
+            } catch (final IOException | UnsupportedFileVersion e) {
+                failures.add(e);
+            }
         }
+        // Some partner apps upload uncompressed Protobuf.
         try {
-            return readDeflate(compressedBytes, !isZlibWrapped);
-        } catch (ZipException ignored) {
-            // fall through and attempt uncompressed protobuf
+            return parse(new ByteArrayInputStream(bytes));
+        } catch (final IOException | UnsupportedFileVersion e) {
+            failures.forEach(e::addSuppressed);
+            throw e;
         }
-        // Last resort: the data was never compressed (e.g. certain iOS partner uploads).
-        return parseDecompressedStream(new ByteArrayInputStream(compressedBytes));
     }
 
     /** Returns true if the bytes start with the GZIP magic number 0x1F 0x8B. */
@@ -151,40 +164,55 @@ public class BinaryFormatDeserializer implements Deserializer {
     }
 
     /**
-     * Decompresses <code>compressedBytes</code> as GZIP and parses the result as a {@link Measurement}.
+     * Decompresses <code>compressedBytes</code> as GZIP and parses the result.
      */
-    private Measurement readGzip(final byte[] compressedBytes)
-            throws IOException, InvalidLifecycleEvents, UnsupportedFileVersion, NoTracksRecorded {
-        try (final var gzipStream = new GZIPInputStream(new ByteArrayInputStream(compressedBytes))) {
-            return parseDecompressedStream(gzipStream);
+    private static de.cyface.protos.model.Measurement readGzip(
+            final byte[] compressedBytes)
+            throws IOException, UnsupportedFileVersion {
+        try (final var gzipStream = new GZIPInputStream(
+                new ByteArrayInputStream(compressedBytes))) {
+            return parse(gzipStream);
         }
     }
 
     /**
-     * Decompresses <code>compressedBytes</code> using an {@link Inflater} and parses the result as a
-     * {@link Measurement}.
+     * Decompresses <code>compressedBytes</code> using an {@link Inflater} and
+     * parses the result.
      *
-     * @param isZlibWrapped <code>true</code> to use standard ZLIB (nowrap=false),
-     *                      <code>false</code> to use raw DEFLATE (nowrap=true)
+     * @param isZlibWrapped <code>true</code> to use standard ZLIB
+     *            (nowrap=false), <code>false</code> to use raw DEFLATE
+     *            (nowrap=true)
      */
-    private Measurement readDeflate(final byte[] compressedBytes, final boolean isZlibWrapped)
-            throws IOException, InvalidLifecycleEvents, UnsupportedFileVersion, NoTracksRecorded {
+    private static de.cyface.protos.model.Measurement readDeflate(
+            final byte[] compressedBytes, final boolean isZlibWrapped)
+            throws IOException, UnsupportedFileVersion {
+        final var inflater = new Inflater(!isZlibWrapped);
         try (final var inflated = new InflaterInputStream(
-                new ByteArrayInputStream(compressedBytes), new Inflater(!isZlibWrapped))) {
-            return parseDecompressedStream(inflated);
+                new ByteArrayInputStream(compressedBytes), inflater)) {
+            return parse(inflated);
+        } finally {
+            // InflaterInputStream does not end an Inflater it did not create.
+            inflater.end();
         }
     }
 
     /**
-     * Parses a decompressed stream as a {@link Measurement}, handling both the Cyface format
-     * (which prepends a 2-byte version header) and the external format (raw protobuf, no header).
+     * Parses a decompressed stream as a Protobuf message, handling both the
+     * Cyface format (which prepends a 2-byte version header) and the
+     * external format (raw protobuf, no header).
      * <p>
-     * The Cyface version header always starts with 0x00 (high byte of a big-endian short for any
-     * version &lt; 256). Protobuf field tags can never start with 0x00 (field number 0 is illegal),
-     * so the two formats are unambiguous.
+     * The Cyface version header always starts with 0x00 (high byte of a
+     * big-endian short for any version &lt; 256). Protobuf field tags can
+     * never start with 0x00 (field number 0 is illegal), so the two formats
+     * are unambiguous.
+     *
+     * @throws IOException If the stream is not a Protobuf message or the
+     *             message contains no known field
+     * @throws UnsupportedFileVersion If the version header is not supported
      */
-    private Measurement parseDecompressedStream(final InputStream decompressedStream)
-            throws IOException, InvalidLifecycleEvents, UnsupportedFileVersion, NoTracksRecorded {
+    private static de.cyface.protos.model.Measurement parse(
+            final InputStream decompressedStream)
+            throws IOException, UnsupportedFileVersion {
         final var pushback = new PushbackInputStream(decompressedStream, 2);
         final var firstTwoBytes = new byte[2];
         final int bytesRead = pushback.read(firstTwoBytes, 0, 2);
@@ -206,7 +234,31 @@ public class BinaryFormatDeserializer implements Deserializer {
             }
         }
         // Stream now points at the raw protobuf payload.
-        return new V3UncompressedBinaryFormatDeserializer(metaData, pushback).read();
+        final var message =
+                de.cyface.protos.model.Measurement.parseFrom(pushback);
+        if (!hasKnownField(message)) {
+            throw new IOException(
+                    "Decoded data contains no known Measurement field.");
+        }
+        return message;
+    }
+
+    /**
+     * Returns true if at least one field of the message is set. A message
+     * that only contains unknown fields is the result of decoding with the
+     * wrong compression mode.
+     */
+    private static boolean hasKnownField(
+            final de.cyface.protos.model.Measurement message) {
+        return message.getFormatVersion() != 0
+                || message.hasLocationRecords()
+                || message.hasAccelerationsBinary()
+                || message.hasRotationsBinary()
+                || message.hasDirectionsBinary()
+                || message.getEventsCount() > 0
+                || message.getImagesCount() > 0
+                || message.getVideosCount() > 0
+                || message.hasCapturingLog();
     }
 
     @Override

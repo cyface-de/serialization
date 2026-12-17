@@ -63,6 +63,21 @@ public class V3UncompressedBinaryFormatDeserializer implements Deserializer {
     @Override
     public Measurement read() throws IOException, InvalidLifecycleEvents, UnsupportedFileVersion, NoTracksRecorded {
         final var measurement = de.cyface.protos.model.Measurement.parseFrom(dataStream);
+        return toMeasurement(metaData, measurement);
+    }
+
+    /**
+     * Builds the tracks of a {@link Measurement} from its Protobuf message.
+     *
+     * @param metaData The metadata of the measurement
+     * @param measurement The parsed Protobuf message
+     * @return The measurement with its tracks
+     * @throws InvalidLifecycleEvents If the lifecycle events are invalid
+     * @throws NoTracksRecorded If the message contains no track
+     */
+    static Measurement toMeasurement(final MetaData metaData,
+            final de.cyface.protos.model.Measurement measurement)
+            throws InvalidLifecycleEvents, NoTracksRecorded {
         final var events = EventDeserializer.deserialize(measurement.getEventsList());
         final var locations = LocationDeserializer.deserialize(measurement.getLocationRecords());
         final var accelerations = Point3DDeserializer

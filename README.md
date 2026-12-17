@@ -129,6 +129,23 @@ Deserializer
 
 Decodes the Cyface Binary Format back into the model classes. It reads raw binary streams (`BinaryFormatDeserializer`), phone export zip files (`ZippedPhoneDataDeserializer`) and extracted SQLite databases of the phone (`UnzippedPhoneDataDeserializer`). `DeserializerFactory` creates the correct deserializer.
 
+`BinaryFormatDeserializer` accepts the compressions the senders use. It
+tries them in this order:
+
+1. GZIP, only if the data starts with the magic bytes `0x1F 0x8B`.
+2. DEFLATE with ZLIB header and raw DEFLATE (`nowrap=true`). It starts
+   with the mode the ZLIB header check suggests. The check can be wrong,
+   so it always tries both.
+3. Uncompressed Protobuf, as some partner apps upload it.
+
+Each attempt may find the 2-byte version header or none. An attempt fails
+on any `IOException`, on `UnsupportedFileVersion` and if the decoded
+message has no known field. Decoding with the wrong mode can produce such
+a message without an error. If all attempts fail, the exception of the
+last one is thrown, with the others as suppressed exceptions. The tracks
+are built from the first decoded message, so `InvalidLifecycleEvents` and
+`NoTracksRecorded` reach the caller unchanged.
+
 Module dependencies: `deserializer -> serializer -> model`. The serializer exports the Protobuf classes with `api`.
 
 Development
