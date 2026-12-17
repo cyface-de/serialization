@@ -20,8 +20,11 @@ package de.cyface.deserializer.factory;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.arrayWithSize;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.emptyArray;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.ByteArrayInputStream;
@@ -83,21 +86,29 @@ class BinaryFormatDeserializerCompressionTest {
      * The encodings a sender may use for its data.
      */
     enum Encoding {
-        GZIP(bytes -> gzip(withHeader(bytes))),
-        ZLIB(bytes -> deflate(withHeader(bytes), false)),
-        RAW_DEFLATE(bytes -> deflate(withHeader(bytes), true)),
-        UNCOMPRESSED_WITH_HEADER(BinaryFormatDeserializerCompressionTest
-                ::withHeader),
-        UNCOMPRESSED_WITHOUT_HEADER(bytes -> bytes);
+        GZIP(true, BinaryFormatDeserializerCompressionTest::gzip),
+        ZLIB(true, bytes -> deflate(bytes, false)),
+        RAW_DEFLATE(true, bytes -> deflate(bytes, true)),
+        UNCOMPRESSED_WITH_HEADER(true, bytes -> bytes),
+        UNCOMPRESSED_WITHOUT_HEADER(false, bytes -> bytes);
 
-        private final UnaryOperator<byte[]> encoder;
+        private final boolean header;
+        private final UnaryOperator<byte[]> compressor;
 
-        Encoding(final UnaryOperator<byte[]> encoder) {
-            this.encoder = encoder;
+        Encoding(final boolean header,
+                final UnaryOperator<byte[]> compressor) {
+            this.header = header;
+            this.compressor = compressor;
         }
 
         byte[] encode(final byte[] message) {
-            return encoder.apply(message);
+            return encode(message,
+                    BinaryFormatDeserializer.TRANSFER_FILE_FORMAT_VERSION);
+        }
+
+        byte[] encode(final byte[] message, final short version) {
+            return compressor.apply(
+                    header ? withHeader(message, version) : message);
         }
     }
 
@@ -158,6 +169,27 @@ class BinaryFormatDeserializerCompressionTest {
         assertThat(result.getTracks(), hasSize(1));
         assertThat(result.getTracks().get(0).getLocationRecords(),
                 hasSize(LOCATIONS));
+    }
+
+    /**
+     * The attempt with the right compression finds the unsupported version.
+     * The later attempts fail as well, but must not hide it.
+     */
+    @ParameterizedTest
+    @EnumSource(value = Encoding.class, names = {"GZIP", "ZLIB",
+            "RAW_DEFLATE", "UNCOMPRESSED_WITH_HEADER"})
+    void testRead_forUnsupportedVersion(final Encoding encoding) {
+        // Arrange
+        final var data = encoding.encode(message(lifecycle(), locations()),
+                (short) 2);
+
+        // Act
+        final var exception = assertThrows(UnsupportedFileVersion.class,
+                () -> read(data));
+
+        // Assert
+        assertThat(exception.getMessage(), containsString("(2)"));
+        assertThat(exception.getSuppressed(), is(not(emptyArray())));
     }
 
     @Test
@@ -247,9 +279,11 @@ class BinaryFormatDeserializerCompressionTest {
     /**
      * Prepends the 2-byte version header of the Cyface format.
      */
-    private static byte[] withHeader(final byte[] message) {
+    private static byte[] withHeader(final byte[] message,
+            final short version) {
         final var result = new byte[message.length + 2];
-        result[1] = BinaryFormatDeserializer.TRANSFER_FILE_FORMAT_VERSION;
+        result[0] = (byte) (version >>> 8);
+        result[1] = (byte) version;
         System.arraycopy(message, 0, result, 2, message.length);
         return result;
     }

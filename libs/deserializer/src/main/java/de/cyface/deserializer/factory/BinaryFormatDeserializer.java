@@ -98,9 +98,10 @@ public class BinaryFormatDeserializer implements Deserializer {
      *
      * @return The deserialized measurement
      * @throws IOException If no attempt succeeds. Contains the failures of
-     *             the earlier attempts as suppressed exceptions.
-     * @throws UnsupportedFileVersion If no attempt succeeds and the last
-     *             one found an unsupported format version
+     *             the other attempts as suppressed exceptions.
+     * @throws UnsupportedFileVersion If no attempt succeeds and one of them
+     *             found an unsupported format version. Contains the
+     *             failures of the other attempts as suppressed exceptions.
      * @throws InvalidLifecycleEvents If the decoded lifecycle events are
      *             invalid
      * @throws NoTracksRecorded If the decoded message contains no track
@@ -141,9 +142,34 @@ public class BinaryFormatDeserializer implements Deserializer {
         try {
             return parse(new ByteArrayInputStream(bytes));
         } catch (final IOException | UnsupportedFileVersion e) {
-            failures.forEach(e::addSuppressed);
-            throw e;
+            failures.add(e);
         }
+        throw failure(failures);
+    }
+
+    /**
+     * Selects the failure to report if no attempt succeeds: an
+     * {@link UnsupportedFileVersion}, because the attempt that found it could
+     * decompress the data, or else the failure of the last attempt. The other
+     * failures are added to it as suppressed exceptions.
+     *
+     * @return An {@link IOException} to throw
+     * @throws UnsupportedFileVersion If one attempt found an unsupported
+     *             format version
+     */
+    private static IOException failure(final List<Exception> failures)
+            throws UnsupportedFileVersion {
+        final var reported = failures.stream()
+                .filter(UnsupportedFileVersion.class::isInstance)
+                .findFirst()
+                .orElse(failures.get(failures.size() - 1));
+        failures.stream()
+                .filter(failure -> failure != reported)
+                .forEach(reported::addSuppressed);
+        if (reported instanceof UnsupportedFileVersion) {
+            throw (UnsupportedFileVersion) reported;
+        }
+        return (IOException) reported;
     }
 
     /** Returns true if the bytes start with the GZIP magic number 0x1F 0x8B. */
