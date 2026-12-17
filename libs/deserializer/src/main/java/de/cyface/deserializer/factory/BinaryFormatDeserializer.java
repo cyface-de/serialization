@@ -142,7 +142,7 @@ public class BinaryFormatDeserializer implements Deserializer {
         }
         // Some partner apps upload uncompressed Protobuf.
         try {
-            return parse(new ByteArrayInputStream(bytes), () -> false);
+            return parse(new ByteArrayInputStream(bytes), null);
         } catch (final IOException | UnsupportedFileVersion e) {
             failures.add(e);
         }
@@ -239,11 +239,14 @@ public class BinaryFormatDeserializer implements Deserializer {
      *
      * @param decompressedStream The data to parse
      * @param decodedCompletely Tells, after the stream was read to its end,
-     *            whether a decompression consumed all input. Only then is a
-     *            version header other than the current one an
-     *            {@link UnsupportedFileVersion}: a wrong decompression fails
-     *            or ends early, and uncompressed uploads never use an older
-     *            version, so uncompressed data passes <code>false</code>.
+     *            whether a decompression consumed all input, or
+     *            <code>null</code> for uncompressed data. A version header
+     *            other than the current one is an
+     *            {@link UnsupportedFileVersion} only after a complete
+     *            decompression: a wrong decompression fails or ends early.
+     *            In uncompressed data any other version, also a newer one,
+     *            is invalid data, because uncompressed uploads always use the
+     *            current version.
      * @throws IOException If the stream is not a Protobuf message, the
      *             message contains no known field or the version header is
      *             invalid: incomplete, 0 (which never existed) or another
@@ -265,6 +268,9 @@ public class BinaryFormatDeserializer implements Deserializer {
             }
             final int version = firstTwoBytes[1] & 0xFF;
             if (version != TRANSFER_FILE_FORMAT_VERSION) {
+                if (decodedCompletely == null) {
+                    throw new IOException("Invalid version header.");
+                }
                 pushback.transferTo(OutputStream.nullOutputStream());
                 if (!decodedCompletely.getAsBoolean()) {
                     throw new IOException("Invalid version header.");
