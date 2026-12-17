@@ -23,7 +23,9 @@ import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.emptyArray;
+import static org.hamcrest.Matchers.hasItemInArray;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -247,6 +249,28 @@ class BinaryFormatDeserializerCompressionTest {
         assertThrows(IOException.class, () -> read(data));
     }
 
+    /**
+     * A raw DEFLATE stream whose decompressed data starts with version 2, but
+     * whose decompression ends before all input is consumed. A wrong
+     * decompression of other data behaves like this, so the version must
+     * not be believed.
+     */
+    @Test
+    void testRead_forVersionHeaderWithoutCompleteDecompression() {
+        // Arrange
+        final var payload = withHeader(message(lifecycle(), locations()),
+                (short) 2);
+        final var data = finalStoredBlockWithTrailingBytes(payload);
+
+        // Act
+        final var exception =
+                assertThrows(IOException.class, () -> read(data));
+
+        // Assert
+        assertThat(exception.getSuppressed(),
+                not(hasItemInArray(instanceOf(UnsupportedFileVersion.class))));
+    }
+
     @Test
     void testRead_forIncompleteVersionHeader() {
         // Arrange
@@ -384,6 +408,22 @@ class BinaryFormatDeserializerCompressionTest {
         } finally {
             inflater.end();
         }
+    }
+
+    /**
+     * Stores <code>payload</code> in a final stored raw DEFLATE block and
+     * appends bytes after the end of the DEFLATE stream.
+     */
+    private static byte[] finalStoredBlockWithTrailingBytes(
+            final byte[] payload) {
+        final int length = payload.length;
+        final var stream = new ByteArrayOutputStream();
+        stream.writeBytes(new byte[] {
+                0x01, (byte) length, (byte) (length >>> 8),
+                (byte) ~length, (byte) (~length >>> 8)});
+        stream.writeBytes(payload);
+        stream.writeBytes(new byte[] {0x01, 0x02, 0x03});
+        return stream.toByteArray();
     }
 
     /**
