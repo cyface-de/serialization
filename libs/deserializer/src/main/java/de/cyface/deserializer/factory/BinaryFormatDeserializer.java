@@ -21,11 +21,13 @@ package de.cyface.deserializer.factory;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PushbackInputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.Inflater;
 import java.util.zip.InflaterInputStream;
@@ -98,9 +100,10 @@ public class BinaryFormatDeserializer implements Deserializer {
      *
      * @return The deserialized measurement
      * @throws IOException If no attempt succeeds. Contains the failures of
-     *             the earlier attempts as suppressed exceptions.
-     * @throws UnsupportedFileVersion If no attempt succeeds and the last
-     *             one found an unsupported format version
+     *             the other attempts as suppressed exceptions.
+     * @throws UnsupportedFileVersion If no attempt succeeds and one of them
+     *             found an unsupported format version. Contains the
+     *             failures of the other attempts as suppressed exceptions.
      * @throws InvalidLifecycleEvents If the decoded lifecycle events are
      *             invalid
      * @throws NoTracksRecorded If the decoded message contains no track
@@ -139,11 +142,36 @@ public class BinaryFormatDeserializer implements Deserializer {
         }
         // Some partner apps upload uncompressed Protobuf.
         try {
-            return parse(new ByteArrayInputStream(bytes));
+            return parse(new ByteArrayInputStream(bytes), null);
         } catch (final IOException | UnsupportedFileVersion e) {
-            failures.forEach(e::addSuppressed);
-            throw e;
+            failures.add(e);
         }
+        throw failure(failures);
+    }
+
+    /**
+     * Selects the failure to report if no attempt succeeds: an
+     * {@link UnsupportedFileVersion}, because only an attempt that
+     * decompressed all data reports one, or else the failure of the last
+     * attempt. The other failures are added to it as suppressed exceptions.
+     *
+     * @return An {@link IOException} to throw
+     * @throws UnsupportedFileVersion If one attempt found an unsupported
+     *             format version
+     */
+    private static IOException failure(final List<Exception> failures)
+            throws UnsupportedFileVersion {
+        final var reported = failures.stream()
+                .filter(UnsupportedFileVersion.class::isInstance)
+                .findFirst()
+                .orElse(failures.get(failures.size() - 1));
+        failures.stream()
+                .filter(failure -> failure != reported)
+                .forEach(reported::addSuppressed);
+        if (reported instanceof UnsupportedFileVersion) {
+            throw (UnsupportedFileVersion) reported;
+        }
+        return (IOException) reported;
     }
 
     /** Returns true if the bytes start with the GZIP magic number 0x1F 0x8B. */
@@ -171,7 +199,8 @@ public class BinaryFormatDeserializer implements Deserializer {
             throws IOException, UnsupportedFileVersion {
         try (final var gzipStream = new GZIPInputStream(
                 new ByteArrayInputStream(compressedBytes))) {
-            return parse(gzipStream);
+            // Reading to the end checks the CRC of the GZIP trailer
+            return parse(gzipStream, () -> true);
         }
     }
 
@@ -187,9 +216,11 @@ public class BinaryFormatDeserializer implements Deserializer {
             final byte[] compressedBytes, final boolean isZlibWrapped)
             throws IOException, UnsupportedFileVersion {
         final var inflater = new Inflater(!isZlibWrapped);
-        try (final var inflated = new InflaterInputStream(
-                new ByteArrayInputStream(compressedBytes), inflater)) {
-            return parse(inflated);
+        final var source = new ByteArrayInputStream(compressedBytes);
+        try (final var inflated = new InflaterInputStream(source, inflater)) {
+            return parse(inflated, () -> inflater.finished()
+                    && inflater.getRemaining() == 0
+                    && source.available() == 0);
         } finally {
             // InflaterInputStream does not end an Inflater it did not create.
             inflater.end();
@@ -206,32 +237,50 @@ public class BinaryFormatDeserializer implements Deserializer {
      * never start with 0x00 (field number 0 is illegal), so the two formats
      * are unambiguous.
      *
-     * @throws IOException If the stream is not a Protobuf message or the
-     *             message contains no known field
-     * @throws UnsupportedFileVersion If the version header is not supported
+     * @param decompressedStream The data to parse
+     * @param decodedCompletely Tells, after the stream was read to its end,
+     *            whether a decompression consumed all input, or
+     *            <code>null</code> for uncompressed data. A version header
+     *            other than the current one is an
+     *            {@link UnsupportedFileVersion} only after a complete
+     *            decompression: a wrong decompression fails or ends early.
+     *            In uncompressed data any other version, also a newer one,
+     *            is invalid data, because uncompressed uploads always use the
+     *            current version.
+     * @throws IOException If the stream is not a Protobuf message, the
+     *             message contains no known field or the version header is
+     *             invalid: incomplete, 0 (which never existed) or another
+     *             version without a complete decompression
+     * @throws UnsupportedFileVersion If completely decompressed data has an
+     *             unsupported version header
      */
     private static de.cyface.protos.model.Measurement parse(
-            final InputStream decompressedStream)
+            final InputStream decompressedStream,
+            final BooleanSupplier decodedCompletely)
             throws IOException, UnsupportedFileVersion {
         final var pushback = new PushbackInputStream(decompressedStream, 2);
         final var firstTwoBytes = new byte[2];
-        final int bytesRead = pushback.read(firstTwoBytes, 0, 2);
-        if (bytesRead > 0) {
-            pushback.unread(firstTwoBytes, 0, bytesRead);
-        }
-
+        final int bytesRead = pushback.readNBytes(firstTwoBytes, 0, 2);
         if (bytesRead >= 1 && firstTwoBytes[0] == 0x00) {
-            // Cyface format: validate the version and consume the 2-byte header.
-            final short version = bytesRead == 2
-                    ? (short) (((firstTwoBytes[0] & 0xFF) << 8) | (firstTwoBytes[1] & 0xFF))
-                    : 0;
+            // Cyface format: validate the consumed 2-byte header
+            if (bytesRead < 2 || firstTwoBytes[1] == 0x00) {
+                throw new IOException("Invalid version header.");
+            }
+            final int version = firstTwoBytes[1] & 0xFF;
             if (version != TRANSFER_FILE_FORMAT_VERSION) {
-                throw new UnsupportedFileVersion(
-                        String.format("Encountered data in invalid format version (%s).", version));
+                if (decodedCompletely == null) {
+                    throw new IOException("Invalid version header.");
+                }
+                pushback.transferTo(OutputStream.nullOutputStream());
+                if (!decodedCompletely.getAsBoolean()) {
+                    throw new IOException("Invalid version header.");
+                }
+                throw new UnsupportedFileVersion(String.format(
+                        "Encountered data in invalid format version (%s).",
+                        version));
             }
-            if (pushback.read() == -1 || pushback.read() == -1) {
-                throw new IOException("Unexpected end of stream while discarding version header.");
-            }
+        } else if (bytesRead > 0) {
+            pushback.unread(firstTwoBytes, 0, bytesRead);
         }
         // Stream now points at the raw protobuf payload.
         final var message =

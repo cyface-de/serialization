@@ -141,10 +141,18 @@ tries them in this order:
 Each attempt may find the 2-byte version header or none. An attempt fails
 on any `IOException`, on `UnsupportedFileVersion` and if the decoded
 message has no known field. Decoding with the wrong mode can produce such
-a message without an error. If all attempts fail, the exception of the
-last one is thrown, with the others as suppressed exceptions. The tracks
-are built from the first decoded message, so `InvalidLifecycleEvents` and
-`NoTracksRecorded` reach the caller unchanged.
+a message without an error. An incomplete header and version 0 (which
+never existed) count as an `IOException`. Any other unsupported version
+counts as an `UnsupportedFileVersion` only if the attempt decompressed all
+data, else as an `IOException`; a wrong decompression fails or ends early.
+In uncompressed data any version but the current one, also a newer one,
+counts as an `IOException`, because uncompressed uploads always use the
+current version. So a damaged file of an older version may be reported as
+an `IOException`. If all attempts fail, the deserializer throws that
+`UnsupportedFileVersion`, or else the exception of the last attempt, with
+the others as suppressed exceptions. The tracks are built from the first
+decoded message, so `InvalidLifecycleEvents` and `NoTracksRecorded` reach
+the caller unchanged.
 
 Module dependencies: `deserializer -> serializer -> model`. The serializer exports the Protobuf classes with `api`.
 

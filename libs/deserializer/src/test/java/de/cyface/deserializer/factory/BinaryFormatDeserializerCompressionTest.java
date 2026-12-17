@@ -19,9 +19,15 @@
 package de.cyface.deserializer.factory;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.arrayWithSize;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.emptyArray;
+import static org.hamcrest.Matchers.hasItemInArray;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.ByteArrayInputStream;
@@ -83,21 +89,29 @@ class BinaryFormatDeserializerCompressionTest {
      * The encodings a sender may use for its data.
      */
     enum Encoding {
-        GZIP(bytes -> gzip(withHeader(bytes))),
-        ZLIB(bytes -> deflate(withHeader(bytes), false)),
-        RAW_DEFLATE(bytes -> deflate(withHeader(bytes), true)),
-        UNCOMPRESSED_WITH_HEADER(BinaryFormatDeserializerCompressionTest
-                ::withHeader),
-        UNCOMPRESSED_WITHOUT_HEADER(bytes -> bytes);
+        GZIP(true, BinaryFormatDeserializerCompressionTest::gzip),
+        ZLIB(true, bytes -> deflate(bytes, false)),
+        RAW_DEFLATE(true, bytes -> deflate(bytes, true)),
+        UNCOMPRESSED_WITH_HEADER(true, bytes -> bytes),
+        UNCOMPRESSED_WITHOUT_HEADER(false, bytes -> bytes);
 
-        private final UnaryOperator<byte[]> encoder;
+        private final boolean header;
+        private final UnaryOperator<byte[]> compressor;
 
-        Encoding(final UnaryOperator<byte[]> encoder) {
-            this.encoder = encoder;
+        Encoding(final boolean header,
+                final UnaryOperator<byte[]> compressor) {
+            this.header = header;
+            this.compressor = compressor;
         }
 
         byte[] encode(final byte[] message) {
-            return encoder.apply(message);
+            return encode(message,
+                    BinaryFormatDeserializer.TRANSFER_FILE_FORMAT_VERSION);
+        }
+
+        byte[] encode(final byte[] message, final short version) {
+            return compressor.apply(
+                    header ? withHeader(message, version) : message);
         }
     }
 
@@ -158,6 +172,112 @@ class BinaryFormatDeserializerCompressionTest {
         assertThat(result.getTracks(), hasSize(1));
         assertThat(result.getTracks().get(0).getLocationRecords(),
                 hasSize(LOCATIONS));
+    }
+
+    /**
+     * The attempt with the right compression finds the unsupported version.
+     * The later attempts fail as well, but must not hide it.
+     */
+    @ParameterizedTest
+    @EnumSource(value = Encoding.class,
+            names = {"GZIP", "ZLIB", "RAW_DEFLATE"})
+    void testRead_forUnsupportedVersion(final Encoding encoding) {
+        // Arrange
+        final var data = encoding.encode(message(lifecycle(), locations()),
+                (short) 2);
+
+        // Act
+        final var exception = assertThrows(UnsupportedFileVersion.class,
+                () -> read(data));
+
+        // Assert
+        assertThat(exception.getMessage(), containsString("(2)"));
+        assertThat(exception.getSuppressed(), is(not(emptyArray())));
+    }
+
+    /**
+     * Version 0 never existed, so such a header only occurs in data decoded
+     * with the wrong compression. It must not be reported as an unsupported
+     * version.
+     */
+    @ParameterizedTest
+    @EnumSource(value = Encoding.class,
+            names = {"RAW_DEFLATE", "UNCOMPRESSED_WITH_HEADER"})
+    void testRead_forVersionZero(final Encoding encoding) {
+        // Arrange
+        final var data = encoding.encode(message(lifecycle(), locations()),
+                (short) 0);
+
+        // Act, Assert
+        assertThrows(IOException.class, () -> read(data));
+    }
+
+    /**
+     * Uncompressed uploads never use an older version, so such a header in
+     * uncompressed data is invalid data.
+     */
+    @Test
+    void testRead_forUncompressedDataWithUnsupportedVersion() {
+        // Arrange
+        final var data = Encoding.UNCOMPRESSED_WITH_HEADER
+                .encode(message(lifecycle(), locations()), (short) 2);
+
+        // Act
+        final var exception =
+                assertThrows(IOException.class, () -> read(data));
+
+        // Assert
+        assertThat(exception.getMessage(), is("Invalid version header."));
+    }
+
+    /**
+     * A truncated raw DEFLATE stream that starts with a stored block. Read
+     * as uncompressed data, its first bytes 0x00 and the low byte of the
+     * block length look like a version header. The deserializer must report
+     * the read error, not an unsupported version.
+     */
+    @Test
+    void testRead_forTruncatedRawDeflateWithStoredBlock() {
+        // Arrange
+        final var payload = withHeader(message(lifecycle(), locations()),
+                BinaryFormatDeserializer.TRANSFER_FILE_FORMAT_VERSION);
+        final var data = truncatedStoredBlock(payload);
+        assertThat(data[0], is((byte) 0x00));
+        assertThat(data[1], is(not(anyOf(is((byte) 0), is((byte) 3)))));
+
+        // Act, Assert
+        assertThrows(IOException.class, () -> read(data));
+    }
+
+    /**
+     * A raw DEFLATE stream whose decompressed data starts with version 2, but
+     * whose decompression ends before all input is consumed. A wrong
+     * decompression of other data behaves like this, so the version must
+     * not be believed.
+     */
+    @Test
+    void testRead_forVersionHeaderWithoutCompleteDecompression() {
+        // Arrange
+        final var payload = withHeader(message(lifecycle(), locations()),
+                (short) 2);
+        final var data = finalStoredBlockWithTrailingBytes(payload);
+
+        // Act
+        final var exception =
+                assertThrows(IOException.class, () -> read(data));
+
+        // Assert
+        assertThat(exception.getSuppressed(),
+                not(hasItemInArray(instanceOf(UnsupportedFileVersion.class))));
+    }
+
+    @Test
+    void testRead_forIncompleteVersionHeader() {
+        // Arrange
+        final var data = new byte[] {0x00};
+
+        // Act, Assert
+        assertThrows(IOException.class, () -> read(data));
     }
 
     @Test
@@ -247,9 +367,11 @@ class BinaryFormatDeserializerCompressionTest {
     /**
      * Prepends the 2-byte version header of the Cyface format.
      */
-    private static byte[] withHeader(final byte[] message) {
+    private static byte[] withHeader(final byte[] message,
+            final short version) {
         final var result = new byte[message.length + 2];
-        result[1] = BinaryFormatDeserializer.TRANSFER_FILE_FORMAT_VERSION;
+        result[0] = (byte) (version >>> 8);
+        result[1] = (byte) version;
         System.arraycopy(message, 0, result, 2, message.length);
         return result;
     }
@@ -286,6 +408,36 @@ class BinaryFormatDeserializerCompressionTest {
         } finally {
             inflater.end();
         }
+    }
+
+    /**
+     * Stores <code>payload</code> in a final stored raw DEFLATE block and
+     * appends bytes after the end of the DEFLATE stream.
+     */
+    private static byte[] finalStoredBlockWithTrailingBytes(
+            final byte[] payload) {
+        final int length = payload.length;
+        final var stream = new ByteArrayOutputStream();
+        stream.writeBytes(new byte[] {
+                0x01, (byte) length, (byte) (length >>> 8),
+                (byte) ~length, (byte) (~length >>> 8)});
+        stream.writeBytes(payload);
+        stream.writeBytes(new byte[] {0x01, 0x02, 0x03});
+        return stream.toByteArray();
+    }
+
+    /**
+     * Stores <code>payload</code> in a non-final stored raw DEFLATE block
+     * and cuts the stream in the middle of the block.
+     */
+    private static byte[] truncatedStoredBlock(final byte[] payload) {
+        final int length = payload.length;
+        final var stream = new ByteArrayOutputStream();
+        stream.writeBytes(new byte[] {
+                0x00, (byte) length, (byte) (length >>> 8),
+                (byte) ~length, (byte) (~length >>> 8)});
+        stream.write(payload, 0, length / 2);
+        return stream.toByteArray();
     }
 
     /**
